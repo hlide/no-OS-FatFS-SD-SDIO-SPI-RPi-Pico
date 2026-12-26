@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdlib.h>
 //
+#include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
@@ -160,6 +161,12 @@ static void sdio_send_command(const sd_card_t *sd_card_p, uint8_t command, uint3
     crc = crc7_table[crc ^ ((word1 >> 16) & 0xFF)];
     word1 |= crc << 8;
     
+    // NRC: at least 8 SD clocks between the end of the last response and this command (the
+    // clock keeps running). Some cards ignore a command sent sooner, e.g. ACMD41 right after
+    // CMD55's response once the card's power-up has started.
+    const uint32_t nrc_cycles = 8u * CLKDIV * (SDIO_PIO->sm[SDIO_CMD_SM].clkdiv >> PIO_SM0_CLKDIV_INT_LSB);
+    busy_wait_us_32(nrc_cycles / (clock_get_hz(clk_sys) / 1000000u) + 1u);
+
     // Transmit command
     pio_sm_clear_fifos(SDIO_PIO, SDIO_CMD_SM);
     pio_sm_put(SDIO_PIO, SDIO_CMD_SM, word0);
@@ -822,17 +829,29 @@ bool rp2040_sdio_init(sd_card_t *sd_card_p, float clk_div) {
     // This reduces input delay.
     // Because the CLK is driven synchronously to CPU clock,
     // there should be no metastability problems.
-    SDIO_PIO->input_sync_bypass |= (1 << SDIO_CLK) | (1 << SDIO_CMD) | (1 << SDIO_D0) | (1 << SDIO_D1) | (1 << SDIO_D2) | (1 << SDIO_D3);
+    // The bits are relative to the PIO's GPIO base (16 on an RP2350B PIO used for GPIOs 16-47).
+#if PICO_SDK_VERSION_MAJOR >= 2
+    const uint base = pio_get_gpio_base(SDIO_PIO);
+#else
+    const uint base = 0;
+#endif
+    SDIO_PIO->input_sync_bypass |= (1u << (SDIO_CLK - base)) | (1u << (SDIO_CMD - base)) | (1u << (SDIO_D0 - base)) |
+                                   (1u << (SDIO_D1 - base)) | (1u << (SDIO_D2 - base)) | (1u << (SDIO_D3 - base));
 
     // Redirect GPIOs to PIO
 #if PICO_SDK_VERSION_MAJOR < 2
     typedef enum gpio_function gpio_function_t;
 #endif
    gpio_function_t fn;
+#if PICO_SDK_VERSION_MAJOR >= 2
+    // The PIO's own GPIO function, PIO 2 included (it used to get PIO 0's)
+    fn = (gpio_function_t)pio_get_funcsel(SDIO_PIO);
+#else
     if (pio1 == SDIO_PIO) 
         fn = GPIO_FUNC_PIO1;
     else
         fn = GPIO_FUNC_PIO0; 
+#endif
     gpio_set_function(SDIO_CMD, fn);
     gpio_set_function(SDIO_CLK, fn);
     gpio_set_function(SDIO_D0, fn);
